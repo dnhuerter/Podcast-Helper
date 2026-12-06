@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import io
 import json
 import os
@@ -5,6 +7,7 @@ import re
 import shutil
 import smtplib
 import subprocess
+from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -14,56 +17,77 @@ from googleapiclient.http import MediaIoBaseDownload
 
 BASE_DIR = Path(__file__).resolve().parent
 
+
+def _env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.environ.get(name)
+        if val is not None and val != "":
+            return val
+    return default
+
+
 KEY_FILE = Path(
-    os.environ.get(
+    _env_first(
+        "AVMAPPER_KEY_FILE",
         "PODCAST_HELPER_KEY_FILE",
-        BASE_DIR / "Credentials/podcast-helper-516816-78c1f7c1608b.json",
+        default=str(BASE_DIR / "Credentials/podcast-helper-516816-78c1f7c1608b.json"),
     )
 )
-SCRIPTS_FOLDER_ID = os.environ.get("PODCAST_HELPER_SCRIPTS_FOLDER_ID", "")
-RECORDINGS_FOLDER_ID = os.environ.get("PODCAST_HELPER_RECORDINGS_FOLDER_ID", "")
-ALLOWED_UPLOADER_EMAIL = os.environ.get("PODCAST_HELPER_ALLOWED_UPLOADER", "")
-STATE_FILE = Path(os.environ.get("PODCAST_HELPER_STATE_FILE", BASE_DIR / "seen_recordings.json"))
-DOWNLOAD_DIR = Path(os.environ.get("PODCAST_HELPER_DOWNLOAD_DIR", BASE_DIR / "downloads"))
-
-SCHNITT_DIR = Path(
-    os.environ.get(
-        "PODCAST_HELPER_SCHNITT_DIR",
-        BASE_DIR.parent / "Schnitt",
+SCRIPTS_FOLDER_ID = _env_first("AVMAPPER_SCRIPTS_FOLDER_ID", "PODCAST_HELPER_SCRIPTS_FOLDER_ID")
+RECORDINGS_FOLDER_ID = _env_first("AVMAPPER_RECORDINGS_FOLDER_ID", "PODCAST_HELPER_RECORDINGS_FOLDER_ID")
+ALLOWED_UPLOADER_EMAIL = _env_first("AVMAPPER_ALLOWED_UPLOADER", "PODCAST_HELPER_ALLOWED_UPLOADER")
+STATE_FILE = Path(
+    _env_first("AVMAPPER_STATE_FILE", "PODCAST_HELPER_STATE_FILE", default=str(BASE_DIR / "seen_recordings.json"))
+)
+FEEDBACK_STATE_FILE = Path(
+    _env_first(
+        "AVMAPPER_FEEDBACK_STATE_FILE",
+        "PODCAST_HELPER_FEEDBACK_STATE_FILE",
+        default=str(BASE_DIR / ".cache/feedback_state.json"),
     )
+)
+DOWNLOAD_DIR = Path(
+    _env_first("AVMAPPER_DOWNLOAD_DIR", "PODCAST_HELPER_DOWNLOAD_DIR", default=str(BASE_DIR / "downloads"))
+)
+SCHNITT_DIR = Path(
+    _env_first("AVMAPPER_SCHNITT_DIR", "PODCAST_HELPER_SCHNITT_DIR", default=str(Path.home() / "Schnitt"))
 )
 LOGIC_TEMPLATE_PATH = Path(
-    os.environ.get(
+    _env_first(
+        "AVMAPPER_LOGIC_TEMPLATE",
         "PODCAST_HELPER_LOGIC_TEMPLATE",
-        SCHNITT_DIR / "Template.logicx",
+        default=str(BASE_DIR / "Template.logicx"),
     )
 )
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
+AUDIO_EXTENSIONS = {".aac", ".m4a", ".mp3", ".ogg", ".wav", ".aiff", ".flac"}
+SCRIPT_EXTENSIONS = {".txt", ".md", ".rtf", ".docx", ".pdf", ".gdoc"}
 
-AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".aiff"}
-
-SMTP_SERVER = os.environ.get("PODCAST_HELPER_SMTP_SERVER", "smtp.gmail.com")
-SMTP_PORT = int(os.environ.get("PODCAST_HELPER_SMTP_PORT", "465"))
-EMAIL_SENDER = os.environ.get("PODCAST_HELPER_EMAIL_SENDER", "")
-EMAIL_PASSWORD = os.environ.get("PODCAST_HELPER_EMAIL_PASSWORD", "")
-EMAIL_RECEIVER = os.environ.get("PODCAST_HELPER_EMAIL_RECEIVER", EMAIL_SENDER)
+SMTP_SERVER = _env_first("AVMAPPER_SMTP_SERVER", "PODCAST_HELPER_SMTP_SERVER", default="smtp.gmail.com")
+SMTP_PORT = int(_env_first("AVMAPPER_SMTP_PORT", "PODCAST_HELPER_SMTP_PORT", default="465"))
+EMAIL_SENDER = _env_first("AVMAPPER_EMAIL_SENDER", "PODCAST_HELPER_EMAIL_SENDER")
+EMAIL_PASSWORD = _env_first("AVMAPPER_EMAIL_PASSWORD", "PODCAST_HELPER_EMAIL_PASSWORD")
+EMAIL_RECEIVER = _env_first("AVMAPPER_EMAIL_RECEIVER", "PODCAST_HELPER_EMAIL_RECEIVER")
 
 WHISPER_VENV_PYTHON = Path(
-    os.environ.get(
+    _env_first(
+        "AVMAPPER_WHISPER_PYTHON",
         "PODCAST_HELPER_WHISPER_PYTHON",
-        BASE_DIR / ".venv-whisper/bin/python",
+        default=str(BASE_DIR / ".venv-whisper/bin/python"),
     )
 )
 WHISPER_VENV_BIN = Path(
-    os.environ.get(
+    _env_first(
+        "AVMAPPER_WHISPER_BIN",
         "PODCAST_HELPER_WHISPER_BIN",
-        BASE_DIR / ".venv-whisper/bin",
+        default=str(BASE_DIR / ".venv-whisper/bin"),
     )
 )
-WHISPER_MODEL = os.environ.get(
+WHISPER_MODEL = _env_first(
+    "AVMAPPER_WHISPER_MODEL",
     "PODCAST_HELPER_WHISPER_MODEL",
-    "mlx-community/whisper-small-mlx",
+    default="mlx-community/whisper-small-mlx",
 )
 
 
@@ -72,417 +96,647 @@ def get_drive_service():
     return build("drive", "v3", credentials=creds)
 
 
-def list_files(service, folder_id):
-    results = (
-        service.files()
-        .list(
-            q=f"'{folder_id}' in parents and trashed = false",
-            pageSize=100,
-            fields="files(id, name, mimeType, createdTime, webViewLink, owners(emailAddress, displayName))",
+def list_files(service, folder_id: str) -> list[dict]:
+    if not folder_id:
+        return []
+    files: list[dict] = []
+    page_token = None
+    while True:
+        resp = (
+            service.files()
+            .list(
+                q=f"'{folder_id}' in parents and trashed = false",
+                pageSize=100,
+                pageToken=page_token,
+                fields="nextPageToken, files(id, name, mimeType, createdTime, webViewLink, owners(emailAddress, displayName))",
+            )
+            .execute()
         )
-        .execute()
-    )
-    return results.get("files", [])
+        files.extend(resp.get("files", []) or [])
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return files
 
 
-def get_owner_emails(file_info):
-    return [
-        o.get("emailAddress", "").strip().lower()
-        for o in file_info.get("owners", [])
-        if o.get("emailAddress")
-    ]
+def download_file(service, file_id: str, dest_path: Path) -> Path:
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    request = service.files().get_media(fileId=file_id)
+    fh = io.BytesIO()
+    downloader = MediaIoBaseDownload(fh, request)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    dest_path.write_bytes(fh.getvalue())
+    return dest_path
 
 
-def is_allowed_uploader(file_info):
-    allowed = ALLOWED_UPLOADER_EMAIL.strip().lower()
-    return allowed in get_owner_emails(file_info)
+def tokenize_name(text: str) -> set[str]:
+    cleaned = re.sub(r"[^a-zA-Z0-9äöüÄÖÜß]+", " ", (text or "").lower())
+    return {tok for tok in cleaned.split() if len(tok) >= 2}
 
 
-def is_audio_file(file_info):
-    mime = file_info.get("mimeType", "").lower()
-    ext = Path(file_info.get("name", "")).suffix.lower()
-    return mime.startswith("audio/") or ext in AUDIO_EXTENSIONS
+def format_mm_ss(seconds: float) -> str:
+    sec = max(0, int(round(float(seconds or 0.0))))
+    hours = sec // 3600
+    minutes = (sec % 3600) // 60
+    rem_sec = sec % 60
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{rem_sec:02d}"
+    return f"{minutes:02d}:{rem_sec:02d}"
 
 
-def tokenize_name(name):
-    stem = Path(name).stem.lower()
-    return {t for t in re.split(r"[^a-z0-9äöüß]+", stem) if len(t) >= 2}
+def parse_mm_ss_to_seconds(ts: str) -> float:
+    parts = [int(p) for p in (ts or "").strip().split(":") if p.isdigit()]
+    if len(parts) == 2:
+        return float(parts[0] * 60 + parts[1])
+    if len(parts) == 3:
+        return float(parts[0] * 3600 + parts[1] * 60 + parts[2])
+    return 0.0
 
 
-def match_script(audio_name, script_files):
-    audio_tokens = tokenize_name(audio_name)
-    if not audio_tokens:
-        return None
-
-    best_match = None
-    best_score = 0
-    for s in script_files:
-        script_tokens = tokenize_name(s["name"])
-        overlap = len(audio_tokens & script_tokens)
-        if overlap > best_score:
-            best_score = overlap
-            best_match = s
-
-    return best_match if best_score > 0 else None
+def build_episode_names(audio_path: Path, script_path: Path | None = None) -> tuple[str, str]:
+    base = script_path.stem if script_path else audio_path.stem
+    safe_base = re.sub(r"[^\w\-.äöüÄÖÜß ]+", "_", base).strip(" .") or audio_path.stem
+    return f"{safe_base}.logicx", safe_base
 
 
-def sanitize_episode_title(raw_name):
-    cleaned = re.sub(r"^Kopie\s+von\s+", "", raw_name, flags=re.IGNORECASE).strip()
-    cleaned = re.sub(r"\.txt$", "", cleaned, flags=re.IGNORECASE).strip()
-    cleaned = re.sub(r"\s*:\s*", " - ", cleaned)
-    cleaned = re.sub(r"[/\\]+", " - ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
-    return cleaned or "Neue_Episode"
-
-
-def unique_target_path(filename, file_id):
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    target = DOWNLOAD_DIR / filename
-    if target.exists():
-        target = DOWNLOAD_DIR / f"{target.stem}_{file_id[:6]}{target.suffix}"
-    return target
-
-
-def download_binary_file(service, file_info):
-    target = unique_target_path(file_info["name"], file_info["id"])
-    request = service.files().get_media(fileId=file_info["id"])
-    with io.FileIO(target, "wb") as fh:
-        downloader = MediaIoBaseDownload(fh, request)
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
-    return target.resolve()
-
-
-def download_script_file(service, script_info):
-    mime = script_info.get("mimeType", "")
-    name = script_info["name"]
-
-    if mime == "application/vnd.google-apps.document":
-        export_name = name if name.lower().endswith(".txt") else f"{name}.txt"
-        target = unique_target_path(export_name, script_info["id"])
-        request = service.files().export_media(fileId=script_info["id"], mimeType="text/plain")
-        with io.FileIO(target, "wb") as fh:
-            downloader = MediaIoBaseDownload(fh, request)
-            done = False
-            while not done:
-                _, done = downloader.next_chunk()
-        return target.resolve()
-
-    return download_binary_file(service, script_info)
-
-
-def extract_season_episode_folder(raw_text):
-    text = raw_text or ""
-    m_se = re.search(r"S0?([0-9]+)[_\s-]*E0?([0-9]+)", text, flags=re.IGNORECASE)
-    if m_se:
-        return f"Episode_S{int(m_se.group(1))}E{int(m_se.group(2))}"
-    m_e3 = re.search(r"\bE([1-9])([0-9]{2})\b", text, flags=re.IGNORECASE)
-    if m_e3:
-        return f"Episode_S{int(m_e3.group(1))}E{int(m_e3.group(2))}"
-    return None
-
-
-def build_episode_names(audio_path, matched_script):
-    script_name = matched_script.get("name", "") if matched_script else ""
-    audio_stem = Path(audio_path).stem if audio_path else ""
-
-    folder_name = (
-        extract_season_episode_folder(script_name)
-        or extract_season_episode_folder(audio_stem)
-    )
-
-    clean_title = sanitize_episode_title(script_name or audio_stem).strip()
-    if not folder_name:
-        folder_name = clean_title or "Episode"
-
-    logic_base = clean_title if clean_title else folder_name
-    logic_name = f"{logic_base}.logicx"
-    return folder_name, logic_name
-
-
-def copy_template_with_retry(template_path, target_logic_path, retries=2):
-    import time
-
-    last_err = None
-    for attempt in range(retries + 1):
+def copy_template_with_retry(src: Path, dst: Path, attempts: int = 3) -> tuple[bool, str]:
+    last_err = ""
+    for _ in range(max(1, attempts)):
         try:
-            if target_logic_path.exists():
-                shutil.rmtree(target_logic_path)
-            if template_path.is_dir():
-                shutil.copytree(template_path, target_logic_path)
+            if dst.exists():
+                if dst.is_dir():
+                    shutil.rmtree(dst)
+                else:
+                    dst.unlink()
+            if src.is_dir():
+                shutil.copytree(src, dst)
             else:
-                shutil.copy2(template_path, target_logic_path)
-            return None
+                shutil.copy2(src, dst)
+            return True, ""
         except Exception as exc:
-            last_err = exc
-            if attempt < retries:
-                time.sleep(0.4)
-    return last_err
+            last_err = str(exc)
+    return False, last_err
 
 
-def create_episode_logic_workspace(audio_path, matched_script, script_path=None):
+def create_episode_logic_workspace(episode_dir: Path, audio_path: Path, script_path: Path | None = None) -> dict:
     if not SCHNITT_DIR.exists():
         return {"error": f"Schnitt-Ordner nicht gefunden: {SCHNITT_DIR}"}
-
     if not LOGIC_TEMPLATE_PATH.exists():
         return {"error": f"Template nicht gefunden: {LOGIC_TEMPLATE_PATH}"}
 
-    folder_name, target_logic_name = build_episode_names(audio_path, matched_script)
-    episode_dir = SCHNITT_DIR / folder_name
-    episode_dir.mkdir(parents=True, exist_ok=True)
+    target_logic_name, _ = build_episode_names(audio_path, script_path)
+    ep_dir = Path(episode_dir)
+    ep_dir.mkdir(parents=True, exist_ok=True)
 
-    target_logic_path = episode_dir / target_logic_name
+    staged_dir = ep_dir / ".staging_logic"
+    if staged_dir.exists():
+        shutil.rmtree(staged_dir)
+    staged_dir.mkdir(parents=True, exist_ok=True)
 
-    if LOGIC_TEMPLATE_PATH.suffix.lower() == ".logicx":
-        err = copy_template_with_retry(LOGIC_TEMPLATE_PATH, target_logic_path)
-        if err:
-            return {"error": f"Template-Kopie fehlgeschlagen: {err}"}
-        resolved_logic_path = target_logic_path
-    elif LOGIC_TEMPLATE_PATH.is_dir():
-        staged_dir = episode_dir / LOGIC_TEMPLATE_PATH.name
-        err = copy_template_with_retry(LOGIC_TEMPLATE_PATH, staged_dir)
-        if err:
-            return {"error": f"Template-Kopie fehlgeschlagen: {err}"}
-        logic_candidates = list(staged_dir.rglob("*.logicx"))
-        resolved_logic_path = logic_candidates[0] if logic_candidates else staged_dir
+    staged_logic = staged_dir / target_logic_name
+    ok, err = copy_template_with_retry(LOGIC_TEMPLATE_PATH, staged_logic)
+    if not ok:
+        shutil.rmtree(staged_dir, ignore_errors=True)
+        return {"error": f"Template-Kopie fehlgeschlagen: {err}"}
+
+    if staged_logic.is_dir():
+        resolved_logic_path = staged_logic
     else:
-        return {"error": f"Unbekanntes Template-Format: {LOGIC_TEMPLATE_PATH}"}
+        logic_candidates = list(staged_dir.rglob("*.logicx"))
+        if logic_candidates:
+            resolved_logic_path = logic_candidates[0]
+        else:
+            shutil.rmtree(staged_dir, ignore_errors=True)
+            return {"error": f"Unbekanntes Template-Format: {LOGIC_TEMPLATE_PATH}"}
 
-    audio_src = Path(audio_path)
-    audio_in_episode = episode_dir / audio_src.name
-    if audio_src.exists():
-        shutil.copy2(audio_src, audio_in_episode)
+    final_logic_path = ep_dir / resolved_logic_path.name
+    if final_logic_path.exists():
+        if final_logic_path.is_dir():
+            shutil.rmtree(final_logic_path)
+        else:
+            final_logic_path.unlink()
+    shutil.move(str(resolved_logic_path), str(final_logic_path))
+    shutil.rmtree(staged_dir, ignore_errors=True)
 
-    script_in_episode = None
-    if script_path:
-        script_src = Path(script_path)
-        if script_src.exists():
-            script_in_episode = episode_dir / script_src.name
-            shutil.copy2(script_src, script_in_episode)
+    audio_in_episode = ep_dir / audio_path.name
+    if audio_path.resolve() != audio_in_episode.resolve():
+        shutil.copy2(audio_path, audio_in_episode)
+
+    audio_in_logic: Path | None = None
+    if final_logic_path.is_dir():
+        logic_audio_dir = final_logic_path / "Media" / "Audio Files"
+        logic_audio_dir.mkdir(parents=True, exist_ok=True)
+        dest_logic_audio = logic_audio_dir / audio_path.name
+        shutil.copy2(audio_path, dest_logic_audio)
+        audio_in_logic = dest_logic_audio
+
+    script_in_episode: Path | None = None
+    if script_path and Path(script_path).exists():
+        src_script = Path(script_path)
+        script_in_episode = ep_dir / src_script.name
+        if src_script.resolve() != script_in_episode.resolve():
+            shutil.copy2(src_script, script_in_episode)
 
     return {
-        "episode_dir": episode_dir.resolve(),
-        "logic_path": resolved_logic_path.resolve(),
-        "audio_in_episode": audio_in_episode.resolve(),
-        "script_in_episode": script_in_episode.resolve() if script_in_episode else None,
+        "episode_dir": str(ep_dir),
+        "logic_path": str(final_logic_path),
+        "audio_in_episode": str(audio_in_episode),
+        "audio_in_logic": str(audio_in_logic) if audio_in_logic else None,
+        "script_in_episode": str(script_in_episode) if script_in_episode else None,
     }
 
 
-def transcribe_audio_in_episode(audio_path, episode_dir, overwrite=True):
-    audio_file = Path(audio_path)
-    target_dir = Path(episode_dir)
-    transcript_path = target_dir / f"{audio_file.stem}.txt"
-
-    if transcript_path.exists() and not overwrite:
-        existing_text = transcript_path.read_text(encoding="utf-8")
-        return {
-            "transcript_path": transcript_path.resolve(),
-            "chars": len(existing_text),
-        }
+def transcribe_with_segments(audio_path: Path) -> list[dict]:
+    cache_dir = BASE_DIR / ".cache" / "transcripts"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / f"{Path(audio_path).stem}.segments.json"
+    if cache_file.exists():
+        try:
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
 
     if not WHISPER_VENV_PYTHON.exists():
-        return {"error": f"Whisper-Venv nicht gefunden: {WHISPER_VENV_PYTHON}"}
+        return []
 
-    if not audio_file.exists():
-        return {"error": f"Audiodatei nicht gefunden: {audio_file}"}
-
-    py_snippet = (
-        "import json, sys, av, mlx_whisper, numpy as np\n"
+    code = (
+        "import json, sys, av, numpy as np, mlx_whisper\n"
         "audio_path, model_repo = sys.argv[1], sys.argv[2]\n"
         "chunks = []\n"
         "with av.open(audio_path) as container:\n"
-        "    stream = container.streams.audio[0]\n"
-        "    resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)\n"
-        "    for frame in container.decode(stream):\n"
-        "        for r_frame in resampler.resample(frame):\n"
-        "            chunks.append(np.asarray(r_frame.to_ndarray(), dtype=np.float32).reshape(-1))\n"
-        "    for r_frame in resampler.resample(None):\n"
-        "        chunks.append(np.asarray(r_frame.to_ndarray(), dtype=np.float32).reshape(-1))\n"
+        "    stream = next((s for s in container.streams if s.type == 'audio'), None)\n"
+        "    if stream is not None:\n"
+        "        resampler = av.AudioResampler(format='flt', layout='mono', rate=16000)\n"
+        "        for frame in container.decode(stream):\n"
+        "            for r_frame in resampler.resample(frame):\n"
+        "                arr = r_frame.to_ndarray()\n"
+        "                chunks.append(np.asarray(arr, dtype=np.float32).reshape(-1))\n"
         "audio_16k = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)\n"
         "res = mlx_whisper.transcribe(audio_16k, path_or_hf_repo=model_repo, language='de')\n"
-        "print(json.dumps({'text': res.get('text', '')}, ensure_ascii=False))\n"
+        "segs = []\n"
+        "for s in (res.get('segments') or []):\n"
+        "    segs.append({'start': float(s.get('start', 0.0) or 0.0), 'end': float(s.get('end', 0.0) or 0.0), 'text': str(s.get('text', '') or '').strip()})\n"
+        "print(json.dumps(segs, ensure_ascii=False))\n"
     )
-
-    cmd = [str(WHISPER_VENV_PYTHON), "-c", py_snippet, str(audio_file), WHISPER_MODEL]
     env = os.environ.copy()
-    env.pop("FFMPEG_BINARY", None)
     if WHISPER_VENV_BIN.exists():
         env["PATH"] = f"{WHISPER_VENV_BIN}:{env.get('PATH', '')}"
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
-    except Exception as exc:
-        return {"error": f"Whisper-Aufruf fehlgeschlagen: {exc}"}
+        proc = subprocess.run(
+            [str(WHISPER_VENV_PYTHON), "-c", code, str(audio_path), WHISPER_MODEL],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        last_line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else "[]"
+        segments = json.loads(last_line)
+        if isinstance(segments, list):
+            cache_file.write_text(json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
+            return segments
+    except Exception:
+        return []
+    return []
 
-    if proc.returncode != 0:
-        err_msg = (proc.stderr or proc.stdout or "").strip()
-        return {"error": f"Whisper Exit {proc.returncode}: {err_msg[:400]}"}
 
-    last_line = ""
-    for line in (proc.stdout or "").splitlines():
-        if line.strip():
-            last_line = line.strip()
+def _extract_script_anchor_quote(comment_text: str, script_text: str | None) -> str:
+    if not script_text or not comment_text:
+        return ""
+    comment_tokens = tokenize_name(comment_text)
+    if not comment_tokens:
+        return ""
+
+    candidates = [
+        chunk.strip()
+        for chunk in re.split(r"(?:\n\s*\n|(?<=[.!?])\s+)", script_text)
+        if len(chunk.strip()) >= 12
+    ]
+    if not candidates:
+        return ""
+
+    best_chunk = ""
+    best_score = 0.0
+    for chunk in candidates:
+        c_tokens = tokenize_name(chunk)
+        if not c_tokens:
+            continue
+        overlap = len(comment_tokens & c_tokens)
+        if overlap == 0:
+            continue
+        score = overlap / max(len(comment_tokens), 1)
+        if score > best_score:
+            best_score = score
+            best_chunk = chunk
+
+    return best_chunk[:240] if best_score >= 0.25 else ""
+
+
+def estimate_time_window(
+    quote_text: str,
+    segments: list[dict],
+    fallback_comment: str = "",
+    script_text: str | None = None,
+) -> tuple[str, float, str]:
+    effective_quote = (quote_text or "").strip()
+    source_tag = "Zitat"
+    if not effective_quote and script_text:
+        script_quote = _extract_script_anchor_quote(fallback_comment, script_text)
+        if script_quote:
+            effective_quote = script_quote
+            source_tag = "Skript-Abgleich"
+    if not effective_quote:
+        effective_quote = (fallback_comment or "").strip()
+        source_tag = "Kommentar"
+
+    if not effective_quote:
+        return "[00:00 - 00:00]", 0.0, "kein Anker"
+
+    quote_tokens = tokenize_name(effective_quote)
+    total_end = max([float(s.get("end", 0.0) or 0.0) for s in (segments or [])] or [0.0])
+    if not quote_tokens or not segments:
+        start_s = 0.0
+        end_s = min(60.0, total_end) if total_end > 0 else 60.0
+        return f"ca. [{format_mm_ss(start_s)} - {format_mm_ss(end_s)}]", start_s, f"ca. ({source_tag})"
+
+    best_idx = -1
+    best_score = -1.0
+    for idx, seg in enumerate(segments):
+        seg_tokens = tokenize_name(seg.get("text", ""))
+        if not seg_tokens:
+            continue
+        overlap = len(quote_tokens & seg_tokens)
+        if overlap == 0:
+            continue
+        neighbor_tokens = set()
+        if idx > 0:
+            neighbor_tokens |= tokenize_name(segments[idx - 1].get("text", ""))
+        if idx + 1 < len(segments):
+            neighbor_tokens |= tokenize_name(segments[idx + 1].get("text", ""))
+        neighbor_overlap = len(quote_tokens & neighbor_tokens) * 0.25
+
+        ratio = overlap / max(len(quote_tokens), 1)
+        score = overlap + neighbor_overlap + ratio
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_idx < 0:
+        start_s = 0.0
+        end_s = min(60.0, total_end) if total_end > 0 else 60.0
+        return f"ca. [{format_mm_ss(start_s)} - {format_mm_ss(end_s)}]", start_s, f"ca. ({source_tag})"
+
+    seg_start = float(segments[best_idx].get("start", 0.0) or 0.0)
+    seg_end = float(segments[best_idx].get("end", seg_start) or seg_start)
+    if (seg_end - seg_start) < 8.0 and (best_idx + 1) < len(segments):
+        next_end = float(segments[best_idx + 1].get("end", seg_end) or seg_end)
+        seg_end = max(seg_end, next_end)
+
+    start_s = max(0.0, seg_start - 2.0)
+    end_s = max(start_s + 5.0, seg_end + 3.0)
+    if total_end > 0:
+        end_s = min(end_s, total_end)
+
+    return f"[{format_mm_ss(start_s)} - {format_mm_ss(end_s)}]", start_s, source_tag
+
+
+def fetch_doc_comments(service, file_id: str) -> list[dict]:
+    if not file_id:
+        return []
+    all_comments: list[dict] = []
+    page_token = None
+    while True:
+        resp = (
+            service.comments()
+            .list(
+                fileId=file_id,
+                pageSize=100,
+                pageToken=page_token,
+                includeDeleted=False,
+                fields="nextPageToken,comments(id,content,author(displayName),createdTime,resolved,quotedFileContent(value))",
+            )
+            .execute()
+        )
+        all_comments.extend(resp.get("comments", []) or [])
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return all_comments
+
+
+def format_feedback_block(entry: dict) -> str:
+    tags = []
+    if entry.get("resolved"):
+        tags.append("[ERLEDIGT]")
+    elif entry.get("is_new"):
+        tags.append("[NEU]")
+    tag_str = f" {' '.join(tags)}" if tags else ""
+
+    author = entry.get("author") or "Autor"
+    content = (entry.get("content") or "").replace("\r\n", "\n").replace("\n", " ").strip()
+    quote = (entry.get("quote") or "").replace("\r\n", "\n").replace("\n", " ").strip()
+    window = entry.get("window") or "[00:00 - 00:00]"
+    anchor_note = f" [{entry['anchor_source']}]" if entry.get("anchor_source") else ""
+
+    lines = [f'{window}{tag_str}{anchor_note} ({author}) — Kommentar: "{content}"']
+    if quote:
+        lines.append(f'  Zitierte / abgeglichene Stelle: "{quote}"')
+    return "\n".join(lines)
+
+
+def parse_existing_feedback_blocks(txt_path: Path) -> list[dict]:
+    if not txt_path.exists():
+        return []
+    raw = txt_path.read_text(encoding="utf-8")
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in raw.splitlines():
+        if re.match(r"^(?:ca\.\s*)?\[\d{2}:\d{2}(?::\d{2})?\s*-\s*\d{2}:\d{2}(?::\d{2})?\]", line.strip()):
+            if current:
+                blocks.append("\n".join(current).strip())
+                current = []
+            current.append(line)
+        else:
+            if current:
+                current.append(line)
+    if current:
+        blocks.append("\n".join(current).strip())
+
+    parsed: list[dict] = []
+    for blk in blocks:
+        m_ts = re.search(r"\[(\d{2}:\d{2}(?::\d{2})?)\s*-", blk)
+        sort_sec = parse_mm_ss_to_seconds(m_ts.group(1)) if m_ts else 0.0
+        parsed.append({"text": blk, "sort_sec": sort_sec})
+    return parsed
+
+
+def write_sorted_feedback_file(txt_path: Path, entries_or_blocks: list) -> None:
+    normalized: list[dict] = []
+    for item in entries_or_blocks:
+        if isinstance(item, dict) and "text" in item:
+            m_ts = re.search(r"\[(\d{2}:\d{2}(?::\d{2})?)\s*-", item["text"])
+            sort_sec = item.get("sort_sec")
+            if sort_sec is None:
+                sort_sec = parse_mm_ss_to_seconds(m_ts.group(1)) if m_ts else 0.0
+            normalized.append({"text": item["text"].strip(), "sort_sec": float(sort_sec)})
+        elif isinstance(item, str) and item.strip():
+            m_ts = re.search(r"\[(\d{2}:\d{2}(?::\d{2})?)\s*-", item)
+            sort_sec = parse_mm_ss_to_seconds(m_ts.group(1)) if m_ts else 0.0
+            normalized.append({"text": item.strip(), "sort_sec": float(sort_sec)})
+
+    normalized.sort(key=lambda x: x["sort_sec"])
+    header = (
+        "Feedback-Punkte aus Skript & Transkript (chronologisch nach Zeitleiste)\n"
+        "========================================================================\n\n"
+    )
+    body = "\n\n".join(x["text"] for x in normalized)
+    txt_path.parent.mkdir(parents=True, exist_ok=True)
+    txt_path.write_text(header + (body + "\n" if body else ""), encoding="utf-8")
+
+
+def load_feedback_state() -> dict:
+    if not FEEDBACK_STATE_FILE.exists():
+        return {"episodes": {}}
+    try:
+        data = json.loads(FEEDBACK_STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("episodes", {})
+            return data
+    except Exception:
+        pass
+    return {"episodes": {}}
+
+
+def save_feedback_state(state: dict) -> None:
+    FEEDBACK_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    FEEDBACK_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def notify_macos(title: str, message: str) -> None:
+    safe_title = title.replace('"', '\\"')
+    safe_msg = message.replace('"', '\\"')
+    try:
+        subprocess.run(
+            ["osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def notify_feedback_email(episode_name: str, feedback_file: Path, newly_formatted: list[dict], is_initial: bool = False) -> None:
+    if not (SMTP_SERVER and EMAIL_SENDER and EMAIL_PASSWORD and EMAIL_RECEIVER):
+        return
+    body_lines = [
+        f"Episode: {episode_name}",
+        f"Marker-Datei: {feedback_file}",
+        f"Neue Einträge: {len(newly_formatted)}",
+        "",
+    ]
+    for item in newly_formatted:
+        body_lines.append(item["text"])
+        body_lines.append("")
+
+    msg = EmailMessage()
+    msg["Subject"] = f"[avmapper] Feedback-Marker für {episode_name}"
+    msg["From"] = EMAIL_SENDER
+    msg["To"] = EMAIL_RECEIVER
+    msg.set_content("\n".join(body_lines))
 
     try:
-        data = json.loads(last_line)
-    except Exception as exc:
-        return {"error": f"Ungueltige Whisper-Ausgabe: {exc} | Raw: {last_line[:200]}"}
+        with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as smtp:
+            smtp.login(EMAIL_SENDER, EMAIL_PASSWORD)
+            smtp.send_message(msg)
+    except Exception:
+        pass
 
-    text = data.get("text", "")
-    suffix = "\n" if text and not text.endswith("\n") else ""
-    transcript_path.write_text(text + suffix, encoding="utf-8")
+
+def sync_episode_feedback(
+    service,
+    script_file_info: dict | None,
+    episode_dir: Path,
+    audio_path: Path,
+    is_initial_run: bool = False,
+    script_text: str | None = None,
+) -> dict:
+    ep_dir = Path(episode_dir)
+    feedback_file = ep_dir / "Feedback_Marker.txt"
+    new_count = 0
+
+    if not script_file_info or not script_file_info.get("id"):
+        return {"feedback_file": str(feedback_file) if feedback_file.exists() else None, "new_count": 0}
+
+    state = load_feedback_state()
+    ep_key = str(ep_dir.resolve())
+    ep_state = state.setdefault("episodes", {}).setdefault(ep_key, {"known_comment_ids": []})
+    known_ids = set(ep_state.get("known_comment_ids", []))
+
+    raw_comments = fetch_doc_comments(service, script_file_info["id"])
+    new_raw = [c for c in raw_comments if c.get("id") and c.get("id") not in known_ids]
+    if not new_raw:
+        return {"feedback_file": str(feedback_file) if feedback_file.exists() else None, "new_count": 0}
+
+    segments = transcribe_with_segments(audio_path)
+
+    resolved_script_text = script_text
+    if not resolved_script_text and ep_dir.exists():
+        for candidate in ep_dir.iterdir():
+            if candidate.is_file() and candidate.suffix.lower() in {".txt", ".md"} and candidate.name != "Feedback_Marker.txt":
+                try:
+                    resolved_script_text = candidate.read_text(encoding="utf-8", errors="ignore")
+                    break
+                except Exception:
+                    pass
+
+    newly_formatted: list[dict] = []
+    for c in new_raw:
+        quote = ((c.get("quotedFileContent") or {}).get("value") or "").strip()
+        content = (c.get("content") or "").strip()
+        window, sort_sec, anchor_source = estimate_time_window(
+            quote,
+            segments,
+            fallback_comment=content,
+            script_text=resolved_script_text,
+        )
+        entry = {
+            "id": c.get("id"),
+            "author": ((c.get("author") or {}).get("displayName")) or "Autor",
+            "content": content,
+            "quote": quote,
+            "window": window,
+            "anchor_source": anchor_source,
+            "resolved": bool(c.get("resolved", False)),
+            "is_new": not is_initial_run,
+            "sort_sec": sort_sec,
+        }
+        newly_formatted.append({"text": format_feedback_block(entry), "sort_sec": sort_sec})
+        known_ids.add(c["id"])
+        if not is_initial_run:
+            new_count += 1
+
+    ep_state["known_comment_ids"] = sorted(known_ids)
+    ep_state["script_id"] = script_file_info["id"]
+    ep_state["episode_dir"] = str(ep_dir.resolve())
+    save_feedback_state(state)
+
+    existing_blocks = parse_existing_feedback_blocks(feedback_file)
+    combined = existing_blocks + newly_formatted
+    write_sorted_feedback_file(feedback_file, combined)
+
+    if not is_initial_run and new_count > 0:
+        notify_feedback_email(ep_dir.name, feedback_file, newly_formatted, is_initial=False)
+        notify_macos("avmapper", f"{new_count} neue Feedback-Marker für {ep_dir.name}")
 
     return {
-        "transcript_path": transcript_path.resolve(),
-        "chars": len(text),
+        "feedback_file": str(feedback_file),
+        "new_count": new_count,
     }
 
 
-def notify_macos(title, message):
-    safe_title = title.replace('"', '\\"')
-    safe_message = message.replace('"', '\\"')
-    script = f'display notification "{safe_message}" with title "{safe_title}" sound name "Glass"'
-    subprocess.run(["osascript", "-e", script], check=False)
+def load_seen_state() -> dict:
+    if not STATE_FILE.exists():
+        return {"seen_ids": []}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("seen_ids", [])
+            return data
+    except Exception:
+        pass
+    return {"seen_ids": []}
 
 
-def notify_email(processed_items):
-    if not EMAIL_SENDER or not EMAIL_PASSWORD or not EMAIL_RECEIVER:
-        print("Hinweis: E-Mail-Versand uebersprungen (PODCAST_HELPER_EMAIL_SENDER / PODCAST_HELPER_EMAIL_PASSWORD / PODCAST_HELPER_EMAIL_RECEIVER nicht gesetzt).")
+def save_seen_state(state: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def find_matching_script(audio_name: str, scripts: list[dict]) -> dict | None:
+    audio_tokens = tokenize_name(Path(audio_name).stem)
+    if not audio_tokens:
+        return None
+    best_script = None
+    best_score = 0.0
+    for s in scripts:
+        s_tokens = tokenize_name(Path(s.get("name", "")).stem)
+        if not s_tokens:
+            continue
+        overlap = len(audio_tokens & s_tokens)
+        if overlap == 0:
+            continue
+        score = overlap / max(len(audio_tokens), 1)
+        if score > best_score:
+            best_score = score
+            best_script = s
+    return best_script if best_score >= 0.4 else None
+
+
+def main() -> None:
+    service = get_drive_service()
+    recordings = list_files(service, RECORDINGS_FOLDER_ID)
+    scripts = list_files(service, SCRIPTS_FOLDER_ID)
+
+    state = load_seen_state()
+    seen_ids = set(state.get("seen_ids", []))
+    is_initial_run = len(seen_ids) == 0
+
+    audio_items = []
+    for f in recordings:
+        name = f.get("name", "")
+        ext = Path(name).suffix.lower()
+        mime = (f.get("mimeType") or "").lower()
+        if ext in AUDIO_EXTENSIONS or mime.startswith("audio/"):
+            owner_email = ""
+            owners = f.get("owners") or []
+            if owners:
+                owner_email = (owners[0].get("emailAddress") or "").lower()
+            if ALLOWED_UPLOADER_EMAIL and owner_email and owner_email != ALLOWED_UPLOADER_EMAIL.lower():
+                continue
+            audio_items.append(f)
+
+    new_items = [item for item in audio_items if item.get("id") and item["id"] not in seen_ids]
+    if not new_items:
+        print("Keine neuen Audio-Aufnahmen gefunden.")
         return
 
-    lines = ["Folgende neue Audio-Aufnahme(n) wurden verarbeitet:\n"]
-    for item in processed_items:
-        f = item["file"]
-        script = item["matched_script"]
-        logic = item["logic_info"]
-        owners_str = ", ".join(get_owner_emails(f)) or "unbekannt"
+    for item in new_items:
+        file_id = item["id"]
+        name = item["name"]
+        local_audio = download_file(service, file_id, DOWNLOAD_DIR / name)
+        matched_script = find_matching_script(name, scripts)
+        local_script: Path | None = None
+        script_text: str | None = None
 
-        script_in_episode = logic.get("script_in_episode") if isinstance(logic, dict) else None
+        if matched_script and matched_script.get("id"):
+            s_name = matched_script.get("name", "script")
+            s_ext = Path(s_name).suffix.lower() or ".txt"
+            target_script = DOWNLOAD_DIR / (s_name if Path(s_name).suffix else f"{s_name}{s_ext}")
+            local_script = download_file(service, matched_script["id"], target_script)
+            if local_script.suffix.lower() in {".txt", ".md"}:
+                script_text = local_script.read_text(encoding="utf-8", errors="ignore")
 
-        if script:
-            script_info = (
-                f"{script['name']}\n"
-                f"  Skript lokal gespeichert: {item['script_path']}\n"
-                f"  Skript im Schnittordner: {script_in_episode or 'nicht kopiert'}\n"
-                f"  Skript Drive-Link: {script.get('webViewLink', 'kein Link')}"
-            )
-        else:
-            script_info = "Kein passendes Skript im Skripte-Ordner gefunden"
-
-        if "error" in logic:
-            logic_info = f"Fehler: {logic['error']}"
-        else:
-            logic_lines = [
-                f"Episoden-Ordner: {logic['episode_dir']}",
-                f"  Logic-Projekt: {logic['logic_path']}",
-                f"  Aufnahme im Ordner: {logic['audio_in_episode']}",
-            ]
-            if script_in_episode:
-                logic_lines.append(f"  Skript im Ordner: {script_in_episode}")
-            t_info = item.get("transcript_info")
-            if isinstance(t_info, dict) and "transcript_path" in t_info:
-                logic_lines.append(f"  Transkript im Ordner: {t_info['transcript_path']}")
-            elif isinstance(t_info, dict) and "error" in t_info:
-                logic_lines.append(f"  Transkript-Hinweis: {t_info['error']}")
-            logic_info = "\n".join(logic_lines)
-
-        lines.append(
-            f"- Audio: {f['name']} ({f['mimeType']})\n"
-            f"  Uploader/Owner: {owners_str}\n"
-            f"  Audio Download: {item['audio_path']}\n"
-            f"  Audio Drive-Link: {f.get('webViewLink', '')}\n"
-            f"  Passendes Skript: {script_info}\n"
-            f"  Logic-Setup: {logic_info}\n"
+        _, episode_slug = build_episode_names(local_audio, local_script)
+        timestamp_prefix = datetime.now().strftime("%Y-%m-%d")
+        episode_dir = SCHNITT_DIR / f"{timestamp_prefix}_{episode_slug}"
+        create_episode_logic_workspace(episode_dir, local_audio, local_script)
+        sync_episode_feedback(
+            service,
+            matched_script,
+            episode_dir,
+            local_audio,
+            is_initial_run=is_initial_run,
+            script_text=script_text,
         )
 
-    msg = EmailMessage()
-    msg["Subject"] = f"Podcast Helper: {len(processed_items)} neue Folge(n) angelegt"
-    msg["From"] = EMAIL_SENDER
-    msg["To"] = EMAIL_RECEIVER
-    msg.set_content("\n".join(lines))
+        seen_ids.add(file_id)
 
-    with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as smtp:
-        smtp.login(EMAIL_SENDER, EMAIL_PASSWORD)
-        smtp.send_message(msg)
-    print("E-Mail-Benachrichtigung gesendet.")
-
-
-def load_seen_ids():
-    if not STATE_FILE.exists():
-        return set()
-    return set(json.loads(STATE_FILE.read_text(encoding="utf-8")))
-
-
-def save_seen_ids(ids):
-    STATE_FILE.write_text(json.dumps(sorted(ids), indent=2), encoding="utf-8")
-
-
-def main():
-    service = get_drive_service()
-    files = list_files(service, RECORDINGS_FOLDER_ID)
-    current_ids = {f["id"] for f in files}
-
-    if not STATE_FILE.exists():
-        save_seen_ids(current_ids)
-        print(f"Initialer Stand gespeichert ({len(current_ids)} Elemente im Aufnahme-Ordner).")
-        return
-
-    seen_ids = load_seen_ids()
-    new_files = [f for f in files if f["id"] not in seen_ids]
-    new_audio_files = [f for f in new_files if is_audio_file(f)]
-
-    allowed_audio = []
-    for f in new_audio_files:
-        if is_allowed_uploader(f):
-            allowed_audio.append(f)
-        else:
-            owners_str = ", ".join(get_owner_emails(f)) or "unbekannt"
-            print(f"Audio ignoriert (nicht von {ALLOWED_UPLOADER_EMAIL}): {f['name']} [Owner: {owners_str}]")
-
-    if allowed_audio:
-        script_files = list_files(service, SCRIPTS_FOLDER_ID)
-        processed = []
-
-        print(f"{len(allowed_audio)} berechtigte Audio-Aufnahme(n) erkannt:")
-        for f in allowed_audio:
-            audio_path = download_binary_file(service, f)
-            matched = match_script(f["name"], script_files)
-            script_path = download_script_file(service, matched) if matched else None
-            logic_info = create_episode_logic_workspace(audio_path, matched, script_path)
-            transcript_info = None
-            if isinstance(logic_info, dict) and "audio_in_episode" in logic_info:
-                transcript_info = transcribe_audio_in_episode(
-                    logic_info["audio_in_episode"], logic_info["episode_dir"]
-                )
-
-            script_label = f"{matched['name']} -> {script_path}" if matched else "Kein Treffer"
-            logic_label = (
-                logic_info["logic_path"]
-                if "logic_path" in logic_info
-                else logic_info.get("error", "Unbekannt")
-            )
-            print(f"- Audio: {f['name']} -> {audio_path} | Skript: {script_label} | Logic: {logic_label}")
-            processed.append({
-                "file": f,
-                "audio_path": audio_path,
-                "matched_script": matched,
-                "script_path": script_path,
-                "logic_info": logic_info,
-                "transcript_info": transcript_info,
-            })
-
-        names = ", ".join(item["file"]["name"] for item in processed)
-        notify_macos("Podcast Helper - Folge angelegt", names[:180])
-        notify_email(processed)
-    elif new_audio_files:
-        print("Neue Audio-Datei(en) gefunden, aber keine vom berechtigten Uploader.")
-    elif new_files:
-        print(f"{len(new_files)} neue Nicht-Audio-Datei(en) ignoriert.")
-    else:
-        print("Keine neuen Audio-Aufnahmen gefunden.")
-
-    save_seen_ids(current_ids)
+    state["seen_ids"] = sorted(seen_ids)
+    save_seen_state(state)
 
 
 if __name__ == "__main__":
